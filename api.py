@@ -9,8 +9,9 @@ import re
 
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from typing import Optional
 
@@ -116,13 +117,12 @@ def load_llm():
 
 
 def build_prompt(state_dict):
-    """Build instruction prompt matching the v1 Mahoraga system."""
+    """Build instruction prompt from environment state."""
     res = state_dict["resistances"]
-
-    return f"""You are Mahoraga — an adaptive divine general. Analyze the combat state and choose the optimal action.
+    return f"""You are Mahoraga, an adaptive combat agent in a turn-based RL environment.
 
 Current State:
-- Agent HP: {state_dict['agent_hp']}
+- Your HP: {state_dict['agent_hp']}
 - Enemy HP: {state_dict['enemy_hp']}
 - Resistances: Physical={res['physical']}, CE={res['ce']}, Technique={res['technique']}
 - Last Enemy Attack: {state_dict['last_enemy_attack_type']}
@@ -386,6 +386,30 @@ def _smart_agent_action():
     # Default: adapt to weakest resistance
     weakest = min(res, key=res.get)
     return adapt_map.get(weakest.upper(), 0)
+
+# ── Serve React Frontend (SPA Catch-all) ──
+dist_dir = os.path.join(os.path.dirname(__file__), "frontend", "dist")
+
+@app.get("/{full_path:path}")
+async def serve_frontend(full_path: str):
+    """
+    Catch-all route to serve the React frontend build.
+    Serves exact files if they exist, otherwise falls back to index.html for client-side routing.
+    """
+    # Exclude /api routes just in case they fall through (though FastAPI routes them first)
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found")
+        
+    file_path = os.path.join(dist_dir, full_path)
+    if full_path and os.path.isfile(file_path):
+        return FileResponse(file_path)
+        
+    index_path = os.path.join(dist_dir, "index.html")
+    if os.path.isfile(index_path):
+        return FileResponse(index_path)
+        
+    return {"message": "Frontend build not found. Run 'npm run build' in the frontend directory."}
+
 
 
 if __name__ == "__main__":

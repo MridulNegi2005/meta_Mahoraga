@@ -10,13 +10,19 @@ from utils.validators import validate_action
 
 
 class MahoragaEnv:
-    def __init__(self, debug=False, difficulty="hard"):
+    def __init__(self, debug=False, difficulty="hard", enemy=None):
         self.max_hp = MAX_HP
         self.enemy_max_hp = ENEMY_HP
         self.max_turns = MAX_TURNS
-        self.enemy = CurriculumEnemy()
-        self.debug = debug
         self.difficulty = difficulty
+        # Custom enemy overrides difficulty-based CurriculumEnemy
+        if enemy is not None:
+            self._enemy_factory = lambda: enemy.__class__(difficulty=enemy.difficulty)
+            self.enemy = enemy
+        else:
+            self._enemy_factory = lambda: CurriculumEnemy(difficulty=self.difficulty)
+            self.enemy = CurriculumEnemy(difficulty=difficulty)
+        self.debug = debug
         self.reset()
 
     def reset(self):
@@ -30,7 +36,8 @@ class MahoragaEnv:
         self.last_enemy_subtype = None
         self.turn_number = 0
         self.heal_cooldown_counter = 0
-        self.enemy = CurriculumEnemy()  # Reset enemy phase tracking
+        self.attack_history = []
+        self.enemy = self._enemy_factory()
         return self._get_state()
 
     def _get_state(self):
@@ -41,7 +48,8 @@ class MahoragaEnv:
             self.last_enemy_attack_type,
             self.last_enemy_subtype,
             self.last_action,
-            self.turn_number
+            self.turn_number,
+            attack_history=list(self.attack_history)
         )
 
     def step(self, action):
@@ -71,6 +79,11 @@ class MahoragaEnv:
         self.agent_hp = max(0, self.agent_hp - enemy_damage)
         self.last_enemy_attack_type = category
         self.last_enemy_subtype = subtype
+
+        # Track attack history (last 4 attacks, oldest first)
+        self.attack_history.append(category)
+        if len(self.attack_history) > 4:
+            self.attack_history.pop(0)
 
         # Check early death from enemy attack
         if self.agent_hp <= 0:
