@@ -2,9 +2,10 @@
 import logging
 import os
 import re
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -13,10 +14,21 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from encounters import EncounterStore
+from cpu_model import CpuModel
 from utils.constants import MAX_HP, ENEMY_HP, MAX_TURNS
 
-API_VERSION = "4.0.0"
-app = FastAPI(title="Mahoraga Adaptation Engine API", version=API_VERSION)
+API_VERSION = "4.1.0"
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if os.getenv("MAHORAGA_LLM_BACKEND") == "llama-cpp" and os.getenv("MAHORAGA_POLICY") != "rules":
+        Thread(target=warm_cpu_model, daemon=True).start()
+    yield
+    cpu_model.close()
+
+
+app = FastAPI(title="Mahoraga Adaptation Engine API", version=API_VERSION, lifespan=lifespan)
 origins = [value.strip() for value in os.getenv("CORS_ORIGINS", "").split(",") if value.strip()]
 if origins:
     app.add_middleware(CORSMiddleware, allow_origins=origins,
@@ -29,6 +41,7 @@ llm_model = None
 llm_tokenizer = None
 llm_loaded = False
 llm_error = None
+cpu_model = CpuModel()
 logger = logging.getLogger(__name__)
 ACTION_NAMES = {0:"Adapt PHYSICAL",1:"Adapt CE",2:"Adapt TECHNIQUE",
                 3:"Judgment Strike",4:"Regeneration",None:"No action"}
@@ -41,6 +54,16 @@ def load_llm():
         return True
     if llm_error:
         return False
+
+    if os.getenv("MAHORAGA_LLM_BACKEND") == "llama-cpp":
+        try:
+            llm_loaded = cpu_model.load()
+            return llm_loaded
+        except Exception:
+            logger.exception("CPU model failed to load")
+            cpu_model.close()
+            llm_error = "CPU model failed to load; see server logs"
+            return False
 
     model_path = os.path.join(os.path.dirname(__file__), "mahoraga_loral_final")
 
@@ -100,23 +123,15 @@ def load_llm():
         return False
 
 
+def warm_cpu_model():
+    with model_lock:
+        load_llm()
+
+
 def build_prompt(state_dict):
     """Build instruction prompt from environment state."""
     res = state_dict["resistances"]
     return f"""You are Mahoraga, an adaptive combat agent in a turn-based RL environment.
-
-Current State:
-- Your HP: {state_dict['agent_hp']}
-- Enemy HP: {state_dict['enemy_hp']}
-- Resistances: Physical={res['physical']}, CE={res['ce']}, Technique={res['technique']}
-- Last Enemy Attack: {state_dict['last_enemy_attack_type']}
-- Last Action Taken: {state_dict['last_action']}
-- Turn: {state_dict['turn_number']}
-- Recent enemy attacks (oldest first): {state_dict['attack_history']}
-- Adaptation stack: {state_dict['adaptation_stack']}
-- Last adapted category: {state_dict['last_adapted_category']}
-- Heal cooldown remaining: {state_dict['heal_cooldown']}
-- Turns remaining: {MAX_TURNS - state_dict['turn_number']}
 
 Available Actions:
 0 = Adapt Physical Resistance (+40 Physical, -20 others)
@@ -131,6 +146,19 @@ WINNING STRATEGY:
 3. Repeat: Adapt → Adapt → Strike
 4. Heal ONLY when HP is critically low
 
+Current State:
+- Your HP: {state_dict['agent_hp']}
+- Enemy HP: {state_dict['enemy_hp']}
+- Resistances: Physical={res['physical']}, CE={res['ce']}, Technique={res['technique']}
+- Last Enemy Attack: {state_dict['last_enemy_attack_type']}
+- Last Action Taken: {state_dict['last_action']}
+- Turn: {state_dict['turn_number']}
+- Recent enemy attacks (oldest first): {state_dict['attack_history']}
+- Adaptation stack: {state_dict['adaptation_stack']}
+- Last adapted category: {state_dict['last_adapted_category']}
+- Heal cooldown remaining: {state_dict['heal_cooldown']}
+- Turns remaining: {MAX_TURNS - state_dict['turn_number']}
+
 Choose the best action. Return ONLY a single integer (0-4)."""
 
 
@@ -143,6 +171,9 @@ def parse_action(text):
 
 def llm_choose_action(state_dict):
     """Use the trained LLM to pick an action given the current state."""
+    if os.getenv("MAHORAGA_LLM_BACKEND") == "llama-cpp":
+        raw = cpu_model.choose(build_prompt(state_dict))
+        return parse_action(raw), raw
     import torch
 
     prompt = build_prompt(state_dict)
@@ -321,9 +352,17 @@ def health():
 @app.get("/api/model-status")
 def model_status():
     weights = Path(__file__).with_name("mahoraga_loral_final") / "adapter_config.json"
-    return {"loaded":llm_loaded and not bool(llm_error),
-            "weights_present":weights.is_file(),
-            "policy":"llm" if llm_loaded and not llm_error else "rule-based",
+    cpu = os.getenv("MAHORAGA_LLM_BACKEND") == "llama-cpp"
+    loaded = llm_loaded and not bool(llm_error)
+    if cpu:
+        loaded = loaded and cpu_model.loaded and cpu_model.process.poll() is None
+    enabled = os.getenv("MAHORAGA_POLICY") != "rules"
+    return {"loaded":loaded,
+            "weights_present":cpu_model.adapter.is_file() if cpu else weights.is_file(),
+            "policy":"llm" if loaded and enabled else "rule-based",
+            "backend":"llama.cpp-cpu" if cpu else "transformers",
+            "model":"Qwen2.5-3B-Instruct + Mahoraga LoRA",
+            "last_inference_seconds":cpu_model.last_seconds if cpu else None,
             "error":llm_error}
 
 

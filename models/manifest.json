@@ -1,0 +1,14 @@
+{
+  "base": {
+    "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
+    "revision": "7dabda4d13d513e3e842b20f0d435c732f172cbe",
+    "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
+    "sha256": "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"
+  },
+  "adapter": {
+    "filename": "mahoraga-lora-f16.gguf",
+    "sha256": "3a79a0d13acb3dbef28d4a706e493fbdb9ec3f45a009517245815a4aee9e2168",
+    "source_sha256": "feccf4b8cb1a4f58540394ef13f59c6f3dfc5a3dba1d8f052d9dd4e1b2ded5a7",
+    "conversion": "llama.cpp b10930 convert_lora_to_gguf.py --base-model-id Qwen/Qwen2.5-3B-Instruct --outtype f16"
+  }
+}

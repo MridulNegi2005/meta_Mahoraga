@@ -41,3 +41,6 @@ frontend/dist/
 *.zip
 training_stats.json
 training_progress.png
+
+# CPU model artifacts live in the Space, not GitHub
+*.gguf

@@ -10,6 +10,7 @@ jobs:
           python-version: '3.13'
       - run: pip install -r requirements-test.txt
       - run: python -m unittest discover -s tests -p test_api.py -v
+      - run: python -m unittest discover -s tests -p test_cpu_model.py -v
       - run: python tests/test_env.py
       - run: python tests/test_gym_wrapper.py
       - uses: actions/setup-node@v4

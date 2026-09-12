@@ -43,8 +43,9 @@ Mahoraga is a two-person project:
 ### Backend
 - FastAPI exposes `reset`, `step`, `health`, and `model-status` endpoints.
 - Each reset creates an isolated encounter. Send its `encounter_id` and `revision` with each step.
-- The CPU deployment uses the rule-based policy when model weights are absent.
-- A local LoRA checkpoint and optional GPU dependencies enable model inference. Failed inference falls back to rules.
+- The CPU deployment runs Qwen2.5-3B Q4_K_M with the trained Mahoraga LoRA adapter through llama.cpp.
+- The model process listens only on loopback. Missing, busy, or failed inference falls back to rules; each turn reports its actual `policy`.
+- `/api/model-status` reports whether the trained model is loaded and the last inference time.
 
 ### Dashboard
 - A React and Framer Motion interface plays each fight with animated bars and sprites.
@@ -59,7 +60,10 @@ Mahoraga is a two-person project:
 - Run one API worker: encounters are kept in memory and expire after one idle hour or a restart.
 - `/api/health` reports the API version; `/api/model-status` reports the active policy and whether weights exist.
 - GitHub and Hugging Face are separate repositories. A GitHub push alone does not update the Space.
-- The default Docker build installs only the CPU API dependencies. To include optional model dependencies, build with `--build-arg INSTALL_LLM=true`.
+- The Docker build compiles llama.cpp b10930 and downloads the base model at a pinned revision with a checksum check.
+- Before a local Docker build, download `models/mahoraga-lora-f16.gguf` from the Space into `models/`. Model binaries are kept out of GitHub. Their checksums and conversion provenance are in `models/manifest.json`.
+- CPU model inference warms up in the background. With one model slot, concurrent requests can use the reported rule-based fallback.
+- Set `MAHORAGA_POLICY=rules` to disable model decisions. Optional Transformers/GPU packages remain available with `--build-arg INSTALL_LLM=true`; set `MAHORAGA_LLM_BACKEND=transformers` to use that loader.
 - Optional `CORS_ORIGINS` accepts comma-separated frontend origins. The bundled frontend uses the same origin.
 
 ## Technology
@@ -91,4 +95,5 @@ Run the API regression checks with:
 ```bash
 pip install -r requirements-test.txt
 python -m unittest discover -s tests -p test_api.py -v
+python -m unittest discover -s tests -p test_cpu_model.py -v
 ```
