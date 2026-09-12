@@ -74,7 +74,7 @@ class MahoragaGymEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        state = self.env.reset()
+        state = self.env.reset(seed=seed)
         observation = self._encode_state(state)
         info = {}
         return observation, info

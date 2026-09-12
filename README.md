@@ -1,3 +1,12 @@
+---
+title: Mahoraga - Adaptive Combat RL Environment
+emoji: ⚔️
+colorFrom: red
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
 # Mahoraga — Adaptive Combat Reinforcement Learning Environment
 
 Mahoraga is a turn-based combat environment. A small language model learns to change its resistances
@@ -32,9 +41,10 @@ Mahoraga is a two-person project:
   learning.
 
 ### Backend
-- A FastAPI application exposes the `reset`, `step`, and `model-status` endpoints.
-- The backend loads a 4-bit quantized LoRA model on demand.
-- If the model does not load, a rule-based agent replaces it.
+- FastAPI exposes `reset`, `step`, `health`, and `model-status` endpoints.
+- Each reset creates an isolated encounter. Send its `encounter_id` and `revision` with each step.
+- The CPU deployment uses the rule-based policy when model weights are absent.
+- A local LoRA checkpoint and optional GPU dependencies enable model inference. Failed inference falls back to rules.
 
 ### Dashboard
 - A React and Framer Motion interface plays each fight with animated bars and sprites.
@@ -46,6 +56,11 @@ Mahoraga is a two-person project:
 - A multi-stage Docker build compiles the frontend in a Node stage and serves it from a Python
   runtime.
 - The container runs as a non-root user on Hugging Face Spaces.
+- Run one API worker: encounters are kept in memory and expire after one idle hour or a restart.
+- `/api/health` reports the API version; `/api/model-status` reports the active policy and whether weights exist.
+- GitHub and Hugging Face are separate repositories. A GitHub push alone does not update the Space.
+- The default Docker build installs only the CPU API dependencies. To include optional model dependencies, build with `--build-arg INSTALL_LLM=true`.
+- Optional `CORS_ORIGINS` accepts comma-separated frontend origins. The bundled frontend uses the same origin.
 
 ## Technology
 - Python, FastAPI
@@ -71,3 +86,9 @@ Mahoraga is a two-person project:
    pip install -r requirements.txt
    uvicorn api:app --reload
    ```
+
+Run the API regression checks with:
+```bash
+pip install -r requirements-test.txt
+python -m unittest discover -s tests -p test_api.py -v
+```

@@ -1,10 +1,4 @@
-fastapi
-uvicorn
-pydantic
-torch
-transformers
-peft
-bitsandbytes
-accelerate
-gradio
-requests
+# CPU gameplay service. Optional model dependencies: requirements-llm.txt.
+fastapi==0.121.3
+uvicorn==0.46.0
+pydantic==2.13.4

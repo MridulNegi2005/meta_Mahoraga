@@ -1,0 +1,9 @@
+# Optional GPU model and legacy Gradio UI. Core versions remain constrained.
+-r requirements.txt
+torch
+transformers
+peft
+bitsandbytes
+accelerate
+gradio
+requests

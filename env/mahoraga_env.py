@@ -7,25 +7,34 @@ from env.mechanics import (
 from env.rewards import compute_rewards
 from utils.constants import MAX_HP, ENEMY_HP, MAX_TURNS, HEAL_COOLDOWN, ACTION_TO_TYPE
 from utils.validators import validate_action
+import random
+from utils.constants import ATTACK_TYPES, SUBTYPES, BASE_DAMAGE
 
 
 class MahoragaEnv:
     def __init__(self, debug=False, difficulty="hard", enemy=None):
+        if difficulty not in ("easy", "medium", "hard"):
+            raise ValueError("Invalid difficulty")
+        self.rng = random.Random()
         self.max_hp = MAX_HP
         self.enemy_max_hp = ENEMY_HP
         self.max_turns = MAX_TURNS
         self.difficulty = difficulty
         # Custom enemy overrides difficulty-based CurriculumEnemy
         if enemy is not None:
-            self._enemy_factory = lambda: enemy.__class__(difficulty=enemy.difficulty)
+            self._enemy_factory = lambda: enemy.__class__(difficulty=enemy.difficulty, rng=self.rng)
             self.enemy = enemy
         else:
-            self._enemy_factory = lambda: CurriculumEnemy(difficulty=self.difficulty)
+            self._enemy_factory = lambda: CurriculumEnemy(difficulty=self.difficulty, rng=self.rng)
             self.enemy = CurriculumEnemy(difficulty=difficulty)
         self.debug = debug
         self.reset()
 
-    def reset(self):
+    def reset(self, seed=None):
+        if seed is not None:
+            self.rng.seed(seed)
+        self.done = False
+        self.done_reason = None
         self.agent_hp = self.max_hp
         self.enemy_hp = self.enemy_max_hp
         self.resistances = new_resistances()
@@ -49,11 +58,18 @@ class MahoragaEnv:
             self.last_enemy_subtype,
             self.last_action,
             self.turn_number,
-            attack_history=list(self.attack_history)
+            attack_history=list(self.attack_history),
+            adaptation_stack=self.adaptation_stack,
+            heal_cooldown=self.heal_cooldown_counter,
+            last_adapted_category=self.last_adapted_category,
         )
 
     def step(self, action, enemy_category_override=None):
+        if self.done:
+            raise RuntimeError("Episode has ended; call reset before stepping")
         validate_action(action)
+        if enemy_category_override is not None and enemy_category_override not in ATTACK_TYPES:
+            raise ValueError("Invalid enemy attack category")
         self.turn_number += 1
 
         # Decrement heal cooldown at start of turn
@@ -67,11 +83,9 @@ class MahoragaEnv:
             action = None  # Nullify action — agent wastes turn
 
         # 1. Enemy attacks first
-        if enemy_category_override:
-            import random
-            from utils.constants import SUBTYPES, BASE_DAMAGE
+        if enemy_category_override is not None:
             category = enemy_category_override.upper()
-            subtype = random.choice(SUBTYPES[category])
+            subtype = self.rng.choice(SUBTYPES[category])
             ignore_armor = (subtype == "PIERCE")
             attack = {
                 "category": category,
@@ -79,7 +93,8 @@ class MahoragaEnv:
                 "damage": BASE_DAMAGE[category],
                 "ignore_armor": ignore_armor
             }
-            self.enemy.turn += 1  # Advance internal turn
+            if hasattr(self.enemy, "turn"):
+                self.enemy.turn += 1
         else:
             attack = self.enemy.get_attack(
                 turn_number=self.turn_number,
@@ -101,7 +116,9 @@ class MahoragaEnv:
 
         # Check early death from enemy attack
         if self.agent_hp <= 0:
-            self.last_action = action
+            self.last_action = None
+            self.done = True
+            self.done_reason = "Agent defeated"
             info = {
                 "reason": "Agent defeated",
                 "damage_taken": enemy_damage,
@@ -119,7 +136,7 @@ class MahoragaEnv:
                 print(f"[DEBUG] REWARD: {reward_dict} = {total_reward:.2f}")
             return state, total_reward, True, info
 
-        # 2. Mahoraga observes and takes action
+        # 2. Apply the action chosen from the previous turn's observation.
         correct_adaptation = False
         if action is not None:
             correct_adaptation = check_correct_adaptation(action, category)
@@ -173,6 +190,8 @@ class MahoragaEnv:
         elif self.turn_number >= self.max_turns:
             done = True
             info["reason"] = "Turn limit reached"
+        self.done = done
+        self.done_reason = info.get("reason")
 
         # 5. Compute rewards
         state = self._get_state()

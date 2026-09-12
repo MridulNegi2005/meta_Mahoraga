@@ -2,7 +2,7 @@
 FROM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
@@ -20,6 +20,9 @@ WORKDIR $HOME/app
 # Copy requirements and install dependencies
 COPY --chown=user:user requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+COPY --chown=user:user requirements-llm.txt .
+ARG INSTALL_LLM=false
+RUN if [ "$INSTALL_LLM" = "true" ]; then pip install --no-cache-dir -r requirements-llm.txt; fi
 
 # Copy backend files
 COPY --chown=user:user . .

@@ -1,53 +1,37 @@
-"""
-Mahoraga Adaptation Engine — FastAPI Bridge
-Wraps MahoragaEnv with REST endpoints for the React combat dashboard.
-Includes LLM auto-play via trained Qwen 2.5 3B LoRA model.
-"""
-import sys
+"""FastAPI combat service, served alongside the React frontend."""
+import logging
 import os
 import re
+from copy import deepcopy
+from pathlib import Path
+from threading import Lock
+from typing import Literal, Optional
 
-sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
-
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
 
-from env.mahoraga_env import MahoragaEnv
+from encounters import EncounterStore
 from utils.constants import MAX_HP, ENEMY_HP, MAX_TURNS
 
-# ── Action lookup ──
-ACTION_NAMES = {
-    0: "Adapt PHYSICAL",
-    1: "Adapt CE",
-    2: "Adapt TECHNIQUE",
-    3: "Judgment Strike",
-    4: "Regeneration",
-    None: "Wasted Turn",
-}
+API_VERSION = "4.0.0"
+app = FastAPI(title="Mahoraga Adaptation Engine API", version=API_VERSION)
+origins = [value.strip() for value in os.getenv("CORS_ORIGINS", "").split(",") if value.strip()]
+if origins:
+    app.add_middleware(CORSMiddleware, allow_origins=origins,
+        allow_credentials=False, allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"])
 
-app = FastAPI(title="Mahoraga Adaptation Engine API", version="3.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ── Global state ──
-env: Optional[MahoragaEnv] = None
-current_difficulty: str = "hard"
-
-# ── LLM Model (lazy loaded) ──
+store = EncounterStore()
+model_lock = Lock()
 llm_model = None
 llm_tokenizer = None
 llm_loaded = False
-llm_error: Optional[str] = None
-
+llm_error = None
+logger = logging.getLogger(__name__)
+ACTION_NAMES = {0:"Adapt PHYSICAL",1:"Adapt CE",2:"Adapt TECHNIQUE",
+                3:"Judgment Strike",4:"Regeneration",None:"No action"}
 
 def load_llm():
     """Load Qwen 2.5 3B + LoRA for auto-play. Called once on first use."""
@@ -100,7 +84,7 @@ def load_llm():
                 base_model_name,
                 quantization_config=bnb_config,
                 device_map="auto",
-                trust_remote_code=True,
+                trust_remote_code=False,
             )
             llm_model = PeftModel.from_pretrained(base_model, model_path)
             llm_tokenizer = AutoTokenizer.from_pretrained(model_path)
@@ -128,6 +112,11 @@ Current State:
 - Last Enemy Attack: {state_dict['last_enemy_attack_type']}
 - Last Action Taken: {state_dict['last_action']}
 - Turn: {state_dict['turn_number']}
+- Recent enemy attacks (oldest first): {state_dict['attack_history']}
+- Adaptation stack: {state_dict['adaptation_stack']}
+- Last adapted category: {state_dict['last_adapted_category']}
+- Heal cooldown remaining: {state_dict['heal_cooldown']}
+- Turns remaining: {MAX_TURNS - state_dict['turn_number']}
 
 Available Actions:
 0 = Adapt Physical Resistance (+40 Physical, -20 others)
@@ -146,14 +135,10 @@ Choose the best action. Return ONLY a single integer (0-4)."""
 
 
 def parse_action(text):
-    """Extract integer action 0-4 from model output."""
-    text = text.strip()
-    if text in ['0', '1', '2', '3', '4']:
-        return int(text)
-    match = re.search(r'[0-4]', text)
-    if match:
-        return int(match.group())
-    return 0
+    """Reject ambiguous output rather than guessing which digit was intended."""
+    if re.fullmatch(r"[0-4]", text.strip()):
+        return int(text.strip())
+    raise ValueError("Model did not return one action ID")
 
 
 def llm_choose_action(state_dict):
@@ -173,8 +158,7 @@ def llm_choose_action(state_dict):
         outputs = llm_model.generate(
             **inputs,
             max_new_tokens=8,
-            temperature=0.7,
-            do_sample=True,
+            do_sample=False,
             pad_token_id=llm_tokenizer.eos_token_id
         )
 
@@ -183,7 +167,9 @@ def llm_choose_action(state_dict):
     return action, response.strip()
 
 
-# ── Response schemas ──
+
+
+
 class TurnLog(BaseModel):
     turn: int
     enemy_attack_type: str
@@ -203,202 +189,164 @@ class Resistances(BaseModel):
 
 
 class CombatState(BaseModel):
+    encounter_id: str
+    revision: int
     enemy_hp: int
-    enemy_hp_max: int
+    enemy_hp_max: int = ENEMY_HP
     mahoraga_hp: int
-    mahoraga_hp_max: int
+    mahoraga_hp_max: int = MAX_HP
     resistances: Resistances
     adaptation_stack: int
     heal_cooldown: int
     turn_number: int
-    max_turns: int
+    max_turns: int = MAX_TURNS
     done: bool
     done_reason: Optional[str] = None
     turn_log: Optional[TurnLog] = None
-    difficulty: str = "hard"
+    difficulty: str
+    policy: str = "not-selected"
     llm_raw: Optional[str] = None
 
 
 class StepRequest(BaseModel):
-    player_action: Optional[str] = None  # None means auto (based on difficulty)
+    player_action: Optional[Literal["PHYSICAL", "CE", "TECHNIQUE"]] = None
+    encounter_id: Optional[str] = Field(default=None, min_length=20, max_length=100)
+    revision: Optional[int] = Field(default=None, ge=0, strict=True)
 
 
 class ResetRequest(BaseModel):
-    difficulty: str = "hard"
+    difficulty: Literal["easy", "medium", "hard"] = "hard"
+    seed: Optional[int] = Field(default=None, strict=True)
 
 
-# ── Helper ──
-def make_combat_state(state, env_instance, turn_log=None, llm_raw=None):
+def make_combat_state(token, encounter, turn_log=None, policy="not-selected", llm_raw=None):
+    engine = encounter.env
+    state = engine._get_state()
+    res = state["resistances"]
     return CombatState(
-        enemy_hp=state["enemy_hp"],
-        enemy_hp_max=ENEMY_HP,
-        mahoraga_hp=state["agent_hp"],
-        mahoraga_hp_max=MAX_HP,
-        resistances=Resistances(
-            Physical=state["resistances"]["physical"],
-            CE=state["resistances"]["ce"],
-            Technique=state["resistances"]["technique"],
-        ),
-        adaptation_stack=env_instance.adaptation_stack if hasattr(env_instance, 'adaptation_stack') else 0,
-        heal_cooldown=env_instance.heal_cooldown_counter,
-        turn_number=state["turn_number"],
-        max_turns=MAX_TURNS,
-        done=False,
-        done_reason=None,
-        turn_log=turn_log,
-        difficulty=current_difficulty,
-        llm_raw=llm_raw,
+        encounter_id=token, revision=encounter.revision,
+        enemy_hp=state["enemy_hp"], mahoraga_hp=state["agent_hp"],
+        resistances=Resistances(Physical=res["physical"], CE=res["ce"], Technique=res["technique"]),
+        adaptation_stack=engine.adaptation_stack, heal_cooldown=engine.heal_cooldown_counter,
+        turn_number=state["turn_number"], done=engine.done, done_reason=engine.done_reason,
+        turn_log=turn_log, difficulty=engine.difficulty, policy=policy, llm_raw=llm_raw,
     )
 
 
-# ── Endpoints ──
+def _smart_agent_action(engine):
+    """Existing baseline policy, now scoped to one encounter."""
+    state = engine._get_state()
+    if state["agent_hp"] < 300 and engine.heal_cooldown_counter == 0:
+        return 4
+    if engine.adaptation_stack >= 3:
+        return 3
+    if engine.adaptation_stack >= 2 and engine.last_adapted_category == state["last_enemy_attack_type"]:
+        return 3
+    adapt_map = {"PHYSICAL":0,"CE":1,"TECHNIQUE":2}
+    previous = state["last_enemy_attack_type"]
+    return adapt_map.get(previous, adapt_map[min(state["resistances"], key=state["resistances"].get).upper()])
+
+
+def choose_action(engine):
+    global llm_error
+    # A slow optional model must not queue all games behind its inference lock.
+    if os.getenv("MAHORAGA_POLICY", "auto") == "rules" or llm_error:
+        return _smart_agent_action(engine), "rule-based", None
+    if not model_lock.acquire(blocking=False):
+        return _smart_agent_action(engine), "rule-based", None
+    try:
+        if load_llm():
+            action, raw = llm_choose_action(engine._get_state())
+            return action, "llm", raw
+    except Exception:
+        logger.exception("Optional model inference failed; using the baseline policy")
+        llm_error = "Model inference unavailable"
+    finally:
+        model_lock.release()
+    return _smart_agent_action(engine), "rule-based", None
+
 
 @app.post("/api/reset", response_model=CombatState)
-def reset(req: ResetRequest = ResetRequest()):
-    """Reset the environment to initial state with specified difficulty."""
-    global env, current_difficulty
-    current_difficulty = req.difficulty
-    env = MahoragaEnv(difficulty=current_difficulty)
-    env.reset()
-
-    return CombatState(
-        enemy_hp=ENEMY_HP,
-        enemy_hp_max=ENEMY_HP,
-        mahoraga_hp=MAX_HP,
-        mahoraga_hp_max=MAX_HP,
-        resistances=Resistances(Physical=0, CE=0, Technique=0),
-        adaptation_stack=0,
-        heal_cooldown=0,
-        turn_number=0,
-        max_turns=MAX_TURNS,
-        done=False,
-        done_reason=None,
-        turn_log=None,
-        difficulty=current_difficulty,
-    )
-
-
-def _do_step(player_action=None):
-    """Execute one turn of combat. Mahoraga uses LLM to pick action, player uses player_action."""
-    global env
-    if env is None:
-        env = MahoragaEnv(difficulty=current_difficulty)
-        env.reset()
-
-    # Load model on first call
-    if not llm_loaded and not load_llm():
-        # Fallback to smart rule-based agent
-        mahoraga_action = _smart_agent_action()
-        llm_raw = "[FALLBACK] rule-based"
-    else:
-        state_dict = env._get_state()
-        mahoraga_action, llm_raw = llm_choose_action(state_dict)
-
-    state, reward, done, info = env.step(mahoraga_action, enemy_category_override=player_action)
-    action_name = ACTION_NAMES.get(env.last_action, "Unknown")
-
-    turn_log = TurnLog(
-        turn=state["turn_number"],
-        enemy_attack_type=state["last_enemy_attack_type"] or "NONE",
-        enemy_subtype=state["last_enemy_subtype"] or "NONE",
-        mahoraga_action=action_name,
-        damage_taken=info["damage_taken"],
-        damage_dealt=info["damage_dealt"],
-        correct_adaptation=info["correct_adaptation"],
-        reward=round(reward, 2),
-        heal_blocked=info.get("heal_on_cooldown", False),
-    )
-
-    return CombatState(
-        enemy_hp=state["enemy_hp"],
-        enemy_hp_max=ENEMY_HP,
-        mahoraga_hp=state["agent_hp"],
-        mahoraga_hp_max=MAX_HP,
-        resistances=Resistances(
-            Physical=state["resistances"]["physical"],
-            CE=state["resistances"]["ce"],
-            Technique=state["resistances"]["technique"],
-        ),
-        adaptation_stack=info["adaptation_stack"],
-        heal_cooldown=env.heal_cooldown_counter,
-        turn_number=state["turn_number"],
-        max_turns=MAX_TURNS,
-        done=done,
-        done_reason=info.get("reason"),
-        turn_log=turn_log,
-        difficulty=current_difficulty,
-        llm_raw=llm_raw,
-    )
+def reset(request: Request, response: Response, req: ResetRequest = ResetRequest()):
+    try:
+        token, encounter = store.create(req.difficulty, req.seed)
+    except OverflowError:
+        raise HTTPException(503, "Server is busy. Please try again later.")
+    # Body IDs isolate browser tabs; the cookie keeps older same-origin clients working.
+    response.set_cookie("mahoraga_encounter", token, httponly=True,
+                        secure=request.url.scheme == "https", samesite="lax",
+                        max_age=store.ttl, path="/api")
+    response.headers["Cache-Control"] = "no-store"
+    return make_combat_state(token, encounter)
 
 
 @app.post("/api/step", response_model=CombatState)
-def step(req: StepRequest):
-    """Execute one turn of combat."""
-    return _do_step(req.player_action)
+def step(req: StepRequest, request: Request, response: Response):
+    token = req.encounter_id or request.cookies.get("mahoraga_encounter")
+    encounter = store.get(token) if token else None
+    if encounter is None:
+        raise HTTPException(409, "Encounter expired or missing. Start a new round.")
+    with encounter.lock:
+        if req.revision is not None and req.revision != encounter.revision:
+            raise HTTPException(409, "This turn was already processed. Start a new round.")
+        if encounter.env.done:
+            raise HTTPException(409, "Round complete. Start a new round.")
+        # Commit only after the engine and response validation both succeed.
+        candidate = deepcopy(encounter.env)
+        action, policy, raw = choose_action(candidate)
+        state, reward, done, info = candidate.step(action, enemy_category_override=req.player_action)
+        log = TurnLog(
+            turn=state["turn_number"], enemy_attack_type=state["last_enemy_attack_type"] or "NONE",
+            enemy_subtype=state["last_enemy_subtype"] or "NONE",
+            mahoraga_action=ACTION_NAMES.get(candidate.last_action, "No action"),
+            damage_taken=info["damage_taken"], damage_dealt=info["damage_dealt"],
+            correct_adaptation=info["correct_adaptation"], reward=round(reward, 2),
+            heal_blocked=info.get("heal_on_cooldown", False),
+        )
+        from encounters import Encounter
+        result = make_combat_state(token, Encounter(candidate, encounter.revision+1), log, policy, raw)
+        encounter.env = candidate
+        encounter.revision += 1
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@app.get("/api/health")
+def health():
+    revision_file = Path(__file__).with_name("DEPLOY_REVISION")
+    return {"status":"ok", "version":API_VERSION,
+            "source_revision":revision_file.read_text().strip() if revision_file.is_file() else None}
 
 
 @app.get("/api/model-status")
 def model_status():
-    """Check if the LLM model is loaded."""
-    return {
-        "loaded": llm_loaded,
-        "error": llm_error,
-        "model_path": os.path.join(os.path.dirname(__file__), "mahoraga_loral_final"),
-    }
+    weights = Path(__file__).with_name("mahoraga_loral_final") / "adapter_config.json"
+    return {"loaded":llm_loaded and not bool(llm_error),
+            "weights_present":weights.is_file(),
+            "policy":"llm" if llm_loaded and not llm_error else "rule-based",
+            "error":llm_error}
 
 
-def _smart_agent_action():
-    """Rule-based fallback agent mimicking the trained LLM's strategy."""
-    if env is None:
-        return 0
+dist_dir = Path(__file__).parent / "frontend" / "dist"
 
-    state = env._get_state()
-    agent_hp = state["agent_hp"]
-    res = state["resistances"]
-
-    # Heal if critical HP and cooldown ready
-    if agent_hp < 300 and env.heal_cooldown_counter == 0:
-        return 4
-
-    # Judgment Strike if stacks >= 3 (or >= 2 and adapted to right type)
-    if env.adaptation_stack >= 3:
-        return 3
-    if env.adaptation_stack >= 2 and env.last_adapted_category == state.get("last_enemy_attack_type"):
-        return 3
-
-    # Adapt to last enemy attack type
-    last_attack = state.get("last_enemy_attack_type")
-    adapt_map = {"PHYSICAL": 0, "CE": 1, "TECHNIQUE": 2}
-    if last_attack and last_attack in adapt_map:
-        return adapt_map[last_attack]
-
-    # Default: adapt to weakest resistance
-    weakest = min(res, key=res.get)
-    return adapt_map.get(weakest.upper(), 0)
-
-# ── Serve React Frontend (SPA Catch-all) ──
-dist_dir = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 
 @app.get("/{full_path:path}")
-async def serve_frontend(full_path: str):
-    """
-    Catch-all route to serve the React frontend build.
-    Serves exact files if they exist, otherwise falls back to index.html for client-side routing.
-    """
-    # Exclude /api routes just in case they fall through (though FastAPI routes them first)
-    if full_path.startswith("api/"):
-        raise HTTPException(status_code=404, detail="API endpoint not found")
-        
-    file_path = os.path.join(dist_dir, full_path)
-    if full_path and os.path.isfile(file_path):
-        return FileResponse(file_path)
-        
-    index_path = os.path.join(dist_dir, "index.html")
-    if os.path.isfile(index_path):
-        return FileResponse(index_path)
-        
-    return {"message": "Frontend build not found. Run 'npm run build' in the frontend directory."}
-
+def serve_frontend(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(404, "API endpoint not found")
+    root = Path(dist_dir).resolve()
+    candidate = (root / full_path).resolve()
+    if not candidate.is_relative_to(root):
+        raise HTTPException(404, "File not found")
+    if candidate.is_file():
+        return FileResponse(candidate)
+    # Missing assets should be 404 rather than HTML with a successful status.
+    if Path(full_path).suffix:
+        raise HTTPException(404, "File not found")
+    index = root / "index.html"
+    if index.is_file():
+        return FileResponse(index)
+    raise HTTPException(503, "Frontend build is unavailable")
 
 
 if __name__ == "__main__":

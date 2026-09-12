@@ -19,7 +19,8 @@ class CurriculumEnemy:
         'hard'   — All 3 phases (default)
     """
 
-    def __init__(self, difficulty="hard"):
+    def __init__(self, difficulty="hard", rng=None):
+        self.rng = rng if rng is not None else random.Random()
         self.turn = 0
         self.pattern = ["PHYSICAL", "CE", "TECHNIQUE"]
         self.pattern_index = 0
@@ -38,7 +39,7 @@ class CurriculumEnemy:
             self.turn += 1
 
         category = self._select_category(resistances)
-        subtype = random.choice(SUBTYPES[category])
+        subtype = self.rng.choice(SUBTYPES[category])
         ignore_armor = (subtype == "PIERCE")
 
         return {
@@ -60,8 +61,8 @@ class CurriculumEnemy:
 
         elif self.turn <= PHASE_2_END:
             # Phase 2: Cycle with random injection
-            if random.random() < const.PHASE_2_DEVIATION:
-                return random.choice(ATTACK_TYPES)
+            if self.rng.random() < const.PHASE_2_DEVIATION:
+                return self.rng.choice(ATTACK_TYPES)
             else:
                 category = self.pattern[self.pattern_index]
                 self.pattern_index = (self.pattern_index + 1) % len(self.pattern)
@@ -71,8 +72,8 @@ class CurriculumEnemy:
             # Phase 3: Target lowest resistance (hard only)
             if self.difficulty == "medium":
                 # Medium caps at Phase 2 cycling behavior
-                if random.random() < const.PHASE_2_DEVIATION:
-                    return random.choice(ATTACK_TYPES)
+                if self.rng.random() < const.PHASE_2_DEVIATION:
+                    return self.rng.choice(ATTACK_TYPES)
                 else:
                     category = self.pattern[self.pattern_index]
                     self.pattern_index = (self.pattern_index + 1) % len(self.pattern)
@@ -80,7 +81,7 @@ class CurriculumEnemy:
 
             # Hard: full adaptive AI
             if resistances is None:
-                return random.choice(ATTACK_TYPES)
+                return self.rng.choice(ATTACK_TYPES)
             lowest = min(resistances, key=resistances.get)
             return lowest
 
@@ -96,7 +97,8 @@ class DifficultyEnemy:
 
     VALID_DIFFICULTIES = ("easy", "medium", "hard")
 
-    def __init__(self, difficulty="medium"):
+    def __init__(self, difficulty="medium", rng=None):
+        self.rng = rng if rng is not None else random.Random()
         if difficulty not in self.VALID_DIFFICULTIES:
             raise ValueError(f"Invalid difficulty: {difficulty}. Must be one of {self.VALID_DIFFICULTIES}")
         self.difficulty = difficulty
@@ -109,7 +111,7 @@ class DifficultyEnemy:
         Same interface as CurriculumEnemy for drop-in use.
         """
         category = self._select_category(resistances)
-        subtype = random.choice(SUBTYPES[category])
+        subtype = self.rng.choice(SUBTYPES[category])
         ignore_armor = (subtype == "PIERCE")
 
         return {
@@ -127,17 +129,17 @@ class DifficultyEnemy:
 
         elif self.difficulty == "medium":
             # Cycle with 10% random injection
-            if random.random() < 0.10:
-                return random.choice(ATTACK_TYPES)
+            if self.rng.random() < 0.10:
+                return self.rng.choice(ATTACK_TYPES)
             category = self.pattern[self.pattern_index]
             self.pattern_index = (self.pattern_index + 1) % len(self.pattern)
             return category
 
         else:  # hard
             # Target lowest resistance with 20% random injection
-            if random.random() < 0.20:
-                return random.choice(ATTACK_TYPES)
+            if self.rng.random() < 0.20:
+                return self.rng.choice(ATTACK_TYPES)
             if resistances is None:
-                return random.choice(ATTACK_TYPES)
+                return self.rng.choice(ATTACK_TYPES)
             lowest = min(resistances, key=resistances.get)
             return lowest
