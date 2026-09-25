@@ -13,7 +13,7 @@ Mahoraga is a turn-based combat environment. A small language model learns to ch
 against an enemy that attacks its weak points. The team built the project in a 36-hour hackathon and
 reached the national in-person final.
 
-Live demo: https://huggingface.co/spaces/MridulNegi2005/Project-Mahoraga
+Live demo: https://mahoraga.mridulnegi.dev/
 
 Mahoraga is a two-person project:
 - Mridul Negi built the FastAPI backend, the React dashboard, the container build, and most of the
